@@ -1035,6 +1035,12 @@ class ProposeDefinitionsResponse(BaseModel):
     unmatched_count: int
 
 
+class SuggestMetricCategoryRequest(BaseModel):
+    """Request body for suggesting a category for one unmatched metric."""
+    metric_type: str
+    unit: Optional[str] = None
+
+
 class MergeProposalRequest(BaseModel):
     """Request to accept or merge a proposed definition."""
     raw_metric_type: str
@@ -1310,6 +1316,12 @@ async def _generate_metric_definitions(unmatched: list[dict], definitions: list[
     if not truly_unmatched:
         return []
 
+    existing_categories = sorted({
+        d.category.strip()
+        for d in definitions
+        if d.category and d.category.strip()
+    })
+
     # Process in batches to avoid gateway timeouts on large prompt/response payloads.
     BATCH_SIZE = 10
     batches = [truly_unmatched[i:i + BATCH_SIZE] for i in range(0, len(truly_unmatched), BATCH_SIZE)]
@@ -1332,6 +1344,9 @@ async def _generate_metric_definitions(unmatched: list[dict], definitions: list[
 
 Here are the unmatched metrics:
 {unmatched_text}
+
+Existing metric categories: {json.dumps(existing_categories)}
+Prefer the most relevant existing category and use its spelling exactly. Create a new category only when none of the existing categories fits.
 
 For each unmatched metric, provide a definition in the following JSON format. Use standard medical knowledge for reference ranges and aliases. If you're unsure about a reference range, omit it (use empty array) rather than guessing.
 
@@ -1455,6 +1470,39 @@ IMPORTANT:
             logger.info(f"Batch {batch_idx}/{len(batches)}: got {len(all_results)} total definitions so far")
 
     return all_results
+
+
+@router.post("/metric-definitions/suggest-category")
+async def suggest_metric_category(
+    payload: SuggestMetricCategoryRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Suggest a category for one unmatched metric using the metric LLM (admin only)."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    metric_type = payload.metric_type.strip()
+    if not metric_type:
+        raise HTTPException(status_code=400, detail="metric_type is required")
+
+    definitions = list((await db.execute(select(MetricDefinition))).scalars().all())
+    generated = await _generate_metric_definitions(
+        [{"metric_type": metric_type, "unit": payload.unit or "", "count": 1}],
+        definitions,
+    )
+    category = next(
+        (
+            str(entry.get("category") or "").strip()
+            for entry in generated
+            if str(entry.get("category") or "").strip()
+        ),
+        None,
+    )
+    if not category:
+        raise HTTPException(status_code=502, detail="The metric LLM did not return a category suggestion")
+
+    return {"category": category}
 
 
 @router.post("/metric-definitions/propose", response_model=ProposeDefinitionsResponse)

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import AuthLayout from '@/components/AuthLayout';
 import { TestTube2, Plus, Edit3, Trash2, AlertTriangle, RefreshCw, Link2, Save, X, ChevronDown, ChevronUp, Sparkles, CheckCircle, Merge, ArrowRight } from 'lucide-react';
 import apiClient from '@/lib/api-client';
@@ -58,6 +58,8 @@ interface ProposedDefinition {
   similarity_score: number;
 }
 
+const CREATE_CATEGORY_OPTION = '__create_new_category__';
+
 const emptyDefinition: Omit<MetricDefinition, 'id'> = {
   name: '',
   category: '',
@@ -87,6 +89,20 @@ export default function AdminMetricDefinitionsPage() {
   const [expandedUnmatched, setExpandedUnmatched] = useState<string | null>(null);
   const [expandedProposal, setExpandedProposal] = useState<string | null>(null);
   const [mapTarget, setMapTarget] = useState<Record<string, number>>({});
+  const [unmatchedCreateForm, setUnmatchedCreateForm] = useState<{
+    metricType: string;
+    name: string;
+    category: string;
+    newCategory: string;
+    suggestedCategory: string;
+    suggestingCategory: boolean;
+    categorySuggestionError: string;
+    unit: string;
+  } | null>(null);
+  const [savingUnmatchedMetric, setSavingUnmatchedMetric] = useState(false);
+  const [categorySuggestions, setCategorySuggestions] = useState<Record<string, string>>({});
+  const [categorySuggestionErrors, setCategorySuggestionErrors] = useState<Record<string, string>>({});
+  const categorySuggestionRequests = useRef<Record<string, Promise<string>>>({});
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
@@ -286,6 +302,119 @@ export default function AdminMetricDefinitionsPage() {
     }
   };
 
+  const handleCreateFromUnmatched = async () => {
+    if (!unmatchedCreateForm || !unmatchedCreateForm.name.trim()) return;
+    const category = unmatchedCreateForm.category === CREATE_CATEGORY_OPTION
+      ? unmatchedCreateForm.newCategory.trim()
+      : unmatchedCreateForm.category.trim();
+    if (!category) return;
+    setSavingUnmatchedMetric(true);
+    try {
+      const res = await apiClient.post('/admin/metric-definitions/merge-proposal', {
+        raw_metric_type: unmatchedCreateForm.metricType,
+        name: unmatchedCreateForm.name.trim(),
+        category,
+        unit: unmatchedCreateForm.unit.trim() || null,
+        data_type: 'float',
+        aliases: [unmatchedCreateForm.metricType],
+        reference_ranges: [],
+        unit_conversions: {},
+        merge_into_definition_id: null,
+      });
+      showMessage('success', `Created "${res.data.name}" in "${category}" and linked imported metrics`);
+      setUnmatchedCreateForm(null);
+      await loadData();
+    } catch (err: any) {
+      showMessage('error', err.response?.data?.detail || 'Failed to create metric definition');
+    } finally {
+      setSavingUnmatchedMetric(false);
+    }
+  };
+
+  const categories = Array.from(new Set(
+    definitions.map(definition => definition.category?.trim()).filter((category): category is string => Boolean(category))
+  )).sort((a, b) => a.localeCompare(b));
+
+  const getCategorySuggestion = (metric: UnmatchedMetric): Promise<string> => {
+    const cachedCategory = categorySuggestions[metric.metric_type];
+    if (cachedCategory) return Promise.resolve(cachedCategory);
+
+    const pendingRequest = categorySuggestionRequests.current[metric.metric_type];
+    if (pendingRequest) return pendingRequest;
+
+    const request = apiClient.post('/admin/metric-definitions/suggest-category', {
+      metric_type: metric.metric_type,
+      unit: metric.latest_unit,
+    }).then(res => {
+      const suggestedCategory = String(res.data.category || '').trim();
+      if (!suggestedCategory) throw new Error('The LLM did not return a category suggestion.');
+      setCategorySuggestions(previous => ({ ...previous, [metric.metric_type]: suggestedCategory }));
+      setCategorySuggestionErrors(previous => {
+        const next = { ...previous };
+        delete next[metric.metric_type];
+        return next;
+      });
+      return suggestedCategory;
+    }).catch(err => {
+      const errorMessage = err.response?.data?.detail || err.message || 'Could not suggest a category. Choose or add one manually.';
+      setCategorySuggestionErrors(previous => ({ ...previous, [metric.metric_type]: errorMessage }));
+      throw new Error(errorMessage);
+    }).finally(() => {
+      delete categorySuggestionRequests.current[metric.metric_type];
+    });
+
+    categorySuggestionRequests.current[metric.metric_type] = request;
+    return request;
+  };
+
+  const handleStartCreateFromUnmatched = async (metric: UnmatchedMetric) => {
+    const cachedCategory = categorySuggestions[metric.metric_type] || '';
+    const cachedError = categorySuggestionErrors[metric.metric_type] || '';
+    const existingCategory = cachedCategory
+      ? categories.find(category => category.toLocaleLowerCase() === cachedCategory.toLocaleLowerCase())
+      : '';
+    setUnmatchedCreateForm({
+      metricType: metric.metric_type,
+      name: metric.metric_type,
+      category: existingCategory || cachedCategory,
+      newCategory: '',
+      suggestedCategory: cachedCategory,
+      suggestingCategory: !cachedCategory && !cachedError,
+      categorySuggestionError: cachedError,
+      unit: metric.latest_unit || '',
+    });
+    if (cachedCategory || cachedError) return;
+
+    try {
+      const suggestedCategory = await getCategorySuggestion(metric);
+      const matchingCategory = categories.find(
+        category => category.toLocaleLowerCase() === suggestedCategory.toLocaleLowerCase()
+      );
+      setUnmatchedCreateForm(form => form?.metricType === metric.metric_type
+        ? {
+            ...form,
+            category: form.category || matchingCategory || suggestedCategory,
+            suggestedCategory,
+            suggestingCategory: false,
+          }
+        : form
+      );
+    } catch (err: any) {
+      setUnmatchedCreateForm(form => form?.metricType === metric.metric_type
+        ? {
+            ...form,
+            suggestingCategory: false,
+            categorySuggestionError: err.message || 'Could not suggest a category. Choose or add one manually.',
+          }
+        : form
+      );
+    }
+  };
+
+  const selectedUnmatchedCategory = unmatchedCreateForm?.category === CREATE_CATEGORY_OPTION
+    ? unmatchedCreateForm.newCategory.trim()
+    : unmatchedCreateForm?.category.trim() || '';
+
   const addReferenceRange = () => {
     setForm(f => ({
       ...f,
@@ -451,7 +580,14 @@ export default function AdminMetricDefinitionsPage() {
             {unmatched.map(um => (
               <div key={um.metric_type} className="border border-gray-200 rounded-lg">
                 <button
-                  onClick={() => setExpandedUnmatched(expandedUnmatched === um.metric_type ? null : um.metric_type)}
+                  onClick={() => {
+                    if (expandedUnmatched === um.metric_type) {
+                      setExpandedUnmatched(null);
+                    } else {
+                      setExpandedUnmatched(um.metric_type);
+                      void getCategorySuggestion(um).catch(() => undefined);
+                    }
+                  }}
                   className="w-full flex items-center justify-between p-3 hover:bg-gray-50"
                 >
                   <div className="flex items-center gap-3">
@@ -489,7 +625,96 @@ export default function AdminMetricDefinitionsPage() {
                       >
                         <Link2 className="h-3 w-3" /> Map
                       </button>
+                      <button
+                        onClick={() => handleStartCreateFromUnmatched(um)}
+                        className="btn-secondary text-xs py-1.5 flex items-center gap-1"
+                      >
+                        <Plus className="h-3 w-3" /> Create definition
+                      </button>
                     </div>
+                    {unmatchedCreateForm?.metricType === um.metric_type && (
+                      <div className="mt-3 grid grid-cols-1 md:grid-cols-4 gap-2 items-end">
+                        <label className="text-xs font-medium text-gray-700">
+                          Canonical name *
+                          <input
+                            autoFocus
+                            value={unmatchedCreateForm.name}
+                            onChange={e => setUnmatchedCreateForm(form => form && ({ ...form, name: e.target.value }))}
+                            className="mt-1 w-full border border-gray-300 rounded px-2 py-1.5 text-sm"
+                          />
+                        </label>
+                        <label className="text-xs font-medium text-gray-700">
+                          Category {unmatchedCreateForm.suggestedCategory && <span className="text-gray-500">(LLM suggested)</span>}
+                          <select
+                            value={unmatchedCreateForm.category}
+                            onChange={e => setUnmatchedCreateForm(form => form && ({
+                              ...form,
+                              category: e.target.value,
+                              newCategory: e.target.value === CREATE_CATEGORY_OPTION ? form.newCategory : '',
+                            }))}
+                            className="mt-1 w-full border border-gray-300 rounded px-2 py-1.5 text-sm"
+                          >
+                            <option value="">Select category...</option>
+                            {unmatchedCreateForm.suggestedCategory && !categories.some(
+                              category => category.toLocaleLowerCase() === unmatchedCreateForm.suggestedCategory.toLocaleLowerCase()
+                            ) && (
+                              <option value={unmatchedCreateForm.suggestedCategory}>
+                                {unmatchedCreateForm.suggestedCategory} (suggested new category)
+                              </option>
+                            )}
+                            {categories.map(category => (
+                              <option key={category} value={category}>
+                                {category}{category.toLocaleLowerCase() === unmatchedCreateForm.suggestedCategory.toLocaleLowerCase() ? ' (suggested)' : ''}
+                              </option>
+                            ))}
+                            <option value={CREATE_CATEGORY_OPTION}>Add a new category...</option>
+                          </select>
+                        </label>
+                        {unmatchedCreateForm.category === CREATE_CATEGORY_OPTION && (
+                          <label className="text-xs font-medium text-gray-700">
+                            New category *
+                            <input
+                              autoFocus
+                              value={unmatchedCreateForm.newCategory}
+                              onChange={e => setUnmatchedCreateForm(form => form && ({ ...form, newCategory: e.target.value }))}
+                              className="mt-1 w-full border border-gray-300 rounded px-2 py-1.5 text-sm"
+                              placeholder="Type a category"
+                            />
+                          </label>
+                        )}
+                        {unmatchedCreateForm.suggestingCategory && (
+                          <p className="text-xs text-gray-500">Getting an LLM category suggestion...</p>
+                        )}
+                        {unmatchedCreateForm.categorySuggestionError && (
+                          <p className="text-xs text-red-600">{unmatchedCreateForm.categorySuggestionError}</p>
+                        )}
+                        <label className="text-xs font-medium text-gray-700">
+                          Unit
+                          <input
+                            value={unmatchedCreateForm.unit}
+                            onChange={e => setUnmatchedCreateForm(form => form && ({ ...form, unit: e.target.value }))}
+                            className="mt-1 w-full border border-gray-300 rounded px-2 py-1.5 text-sm"
+                            placeholder="Optional"
+                          />
+                        </label>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={handleCreateFromUnmatched}
+                            disabled={!unmatchedCreateForm.name.trim() || !selectedUnmatchedCategory || savingUnmatchedMetric}
+                            className="btn-primary text-xs py-1.5 flex items-center gap-1"
+                          >
+                            <Save className="h-3 w-3" /> {savingUnmatchedMetric ? 'Creating...' : 'Create'}
+                          </button>
+                          <button
+                            onClick={() => setUnmatchedCreateForm(null)}
+                            disabled={savingUnmatchedMetric}
+                            className="btn-secondary text-xs py-1.5"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
