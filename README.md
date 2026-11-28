@@ -365,7 +365,8 @@ value. The read path merges them back into one continuous series with a min/max 
 2. **LLM-Proposed Definitions** — `POST /api/admin/metric-definitions/propose` asks the
    metric-library LLM (which falls back to the document LLM) to draft definitions for
    unmatched metrics. Review each, then merge (`merge-proposal`) or
-   **Accept All** (`accept-all-proposals`).
+   **Accept All** (`accept-all-proposals`). Use **Suggest missing categories** to fill
+   blank proposal categories in one bulk action.
 
 Definitions are editable in place (name, unit, aliases, ranges, conversions,
 aggregation, cadence) and deletable, via `/api/admin/metric-definitions` CRUD endpoints.

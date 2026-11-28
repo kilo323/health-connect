@@ -86,6 +86,8 @@ export default function AdminMetricDefinitionsPage() {
   const [proposing, setProposing] = useState(false);
   const [acceptingAll, setAcceptingAll] = useState(false);
   const [proposals, setProposals] = useState<ProposedDefinition[]>([]);
+  const [suggestingProposalCategories, setSuggestingProposalCategories] = useState(false);
+  const [proposalCategorySuggestionError, setProposalCategorySuggestionError] = useState('');
   const [expandedUnmatched, setExpandedUnmatched] = useState<string | null>(null);
   const [expandedProposal, setExpandedProposal] = useState<string | null>(null);
   const [mapTarget, setMapTarget] = useState<Record<string, number>>({});
@@ -242,6 +244,46 @@ export default function AdminMetricDefinitionsPage() {
       await loadData();
     } catch (err: any) {
       showMessage('error', err.response?.data?.detail || 'Failed to apply proposal');
+    }
+  };
+
+  const handleSuggestProposalCategories = async () => {
+    const proposalsMissingCategory = proposals.filter(proposal => !proposal.category?.trim());
+    if (proposalsMissingCategory.length === 0) return;
+
+    setSuggestingProposalCategories(true);
+    setProposalCategorySuggestionError('');
+    try {
+      const res = await apiClient.post('/admin/metric-definitions/suggest-categories', {
+        metrics: proposalsMissingCategory.map(proposal => ({
+          metric_type: proposal.raw_metric_type,
+          unit: proposal.unit,
+        })),
+      });
+      const suggestions = new Map<string, string>(
+        (res.data.suggestions || []).map((suggestion: { metric_type: string; category: string }) => [
+          suggestion.metric_type,
+          suggestion.category,
+        ])
+      );
+      const suggestedCount = proposalsMissingCategory.filter(
+        proposal => suggestions.has(proposal.raw_metric_type)
+      ).length;
+      if (suggestedCount === 0) {
+        setProposalCategorySuggestionError('The LLM did not return any category suggestions.');
+        return;
+      }
+      setProposals(previous => previous.map(proposal => {
+        const category = suggestions.get(proposal.raw_metric_type);
+        return category ? { ...proposal, category } : proposal;
+      }));
+      showMessage('success', `Suggested categories for ${suggestedCount} proposal${suggestedCount === 1 ? '' : 's'}`);
+    } catch (err: any) {
+      setProposalCategorySuggestionError(
+        err.response?.data?.detail || err.message || 'Could not suggest categories.'
+      );
+    } finally {
+      setSuggestingProposalCategories(false);
     }
   };
 
@@ -497,10 +539,23 @@ export default function AdminMetricDefinitionsPage() {
       {/* Proposed Definitions Panel */}
       {proposals.length > 0 && (
         <div className="card mb-6 border-l-4 border-purple-400">
-          <div className="flex items-center gap-2 mb-3">
-            <Sparkles className="h-5 w-5 text-purple-600" />
-            <h2 className="text-lg font-semibold text-gray-900">LLM-Proposed Definitions ({proposals.length})</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-5 w-5 text-purple-600" />
+              <h2 className="text-lg font-semibold text-gray-900">LLM-Proposed Definitions ({proposals.length})</h2>
+            </div>
+            <button
+              onClick={handleSuggestProposalCategories}
+              disabled={suggestingProposalCategories || proposals.every(proposal => Boolean(proposal.category?.trim()))}
+              className="btn-secondary text-sm flex items-center gap-1"
+            >
+              <Sparkles className={`h-4 w-4 ${suggestingProposalCategories ? 'animate-pulse' : ''}`} />
+              {suggestingProposalCategories ? 'Suggesting categories...' : 'Suggest missing categories'}
+            </button>
           </div>
+          {proposalCategorySuggestionError && (
+            <p className="text-sm text-red-600 mb-3">{proposalCategorySuggestionError}</p>
+          )}
           <p className="text-sm text-gray-600 mb-4">
             Review each proposal. Create a new definition, or merge into the suggested existing one to avoid duplicates.
           </p>

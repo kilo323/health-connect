@@ -1041,6 +1041,11 @@ class SuggestMetricCategoryRequest(BaseModel):
     unit: Optional[str] = None
 
 
+class SuggestMetricCategoriesRequest(BaseModel):
+    """Request body for suggesting categories for multiple unmatched metrics."""
+    metrics: list[SuggestMetricCategoryRequest]
+
+
 class MergeProposalRequest(BaseModel):
     """Request to accept or merge a proposed definition."""
     raw_metric_type: str
@@ -1503,6 +1508,49 @@ async def suggest_metric_category(
         raise HTTPException(status_code=502, detail="The metric LLM did not return a category suggestion")
 
     return {"category": category}
+
+
+@router.post("/metric-definitions/suggest-categories")
+async def suggest_metric_categories(
+    payload: SuggestMetricCategoriesRequest,
+    current_user: UserResponse = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Suggest categories for multiple unmatched metrics using the metric LLM."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    metrics = [
+        {"metric_type": metric.metric_type.strip(), "unit": metric.unit or "", "count": 1}
+        for metric in payload.metrics
+        if metric.metric_type.strip()
+    ]
+    if not metrics:
+        raise HTTPException(status_code=400, detail="At least one metric_type is required")
+
+    definitions = list((await db.execute(select(MetricDefinition))).scalars().all())
+    generated = await _generate_metric_definitions(metrics, definitions)
+    requested_types = {metric["metric_type"] for metric in metrics}
+    suggestions: dict[str, str] = {}
+    for entry in generated:
+        if not isinstance(entry, dict):
+            continue
+        category = str(entry.get("category") or "").strip()
+        if not category:
+            continue
+        aliases = entry.get("aliases")
+        if not isinstance(aliases, list):
+            continue
+        for alias in aliases:
+            if isinstance(alias, str) and alias in requested_types:
+                suggestions[alias] = category
+
+    return {
+        "suggestions": [
+            {"metric_type": metric_type, "category": category}
+            for metric_type, category in suggestions.items()
+        ]
+    }
 
 
 @router.post("/metric-definitions/propose", response_model=ProposeDefinitionsResponse)
